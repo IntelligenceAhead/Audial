@@ -1,10 +1,11 @@
 import OpenAI from "npm:openai";
 
-const apiKey = Deno.env.get("OPENAI_API_KEY");
-const _isConfigured = Boolean(apiKey && apiKey.trim());
+const apiKey = Deno.env.get("OPENAI_API_KEY")?.trim() || undefined;
+const _isConfigured = Boolean(apiKey);
 
 export const openai = new OpenAI({
   apiKey: apiKey ?? "openai-api-key-not-configured",
+  baseURL: Deno.env.get("OPENAI_BASE_URL")?.trim() || undefined,
 });
 
 export function isOpenaiConfigured(): boolean {
