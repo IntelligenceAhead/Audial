@@ -10,7 +10,7 @@ const app = new Hono();
 
 app.onError((err, c) => {
   console.error("[api] unhandled error:", err);
-  return c.json({ success: false, error: "internal server error", detail: String(err) }, 500);
+  return c.json({ success: false, error: "internal server error" }, 500);
 });
 
 app.route("/api/healthz", healthApp);
