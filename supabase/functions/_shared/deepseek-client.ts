@@ -1,7 +1,7 @@
 import OpenAI from "npm:openai";
 
-const apiKey = Deno.env.get("DEEPSEEK_API_KEY");
-const _isConfigured = Boolean(apiKey && apiKey.trim());
+const apiKey = Deno.env.get("DEEPSEEK_API_KEY")?.trim() || undefined;
+const _isConfigured = Boolean(apiKey);
 
 export const deepseek = new OpenAI({
   apiKey: apiKey ?? "deepseek-api-key-not-configured",

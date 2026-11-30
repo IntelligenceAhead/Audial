@@ -1,5 +1,5 @@
 import { drizzle } from "npm:drizzle-orm/postgres-js";
-import postgres from "npm:postgres";
+import postgres from "npm:postgres@3.4.7";
 import * as schema from "./schema.ts";
 
 const connectionString = Deno.env.get("DATABASE_URL");
