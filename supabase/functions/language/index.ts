@@ -4,7 +4,7 @@ import { deepseek, DEEPSEEK_MODEL, isDeepseekConfigured } from "../_shared/deeps
 import { isOpenaiConfigured } from "../_shared/openai-client.ts";
 import { optionalClerkAuth, type AuthState } from "../_shared/clerk.ts";
 import { eq, and } from "npm:drizzle-orm";
-import { textToSpeech, speechToText, speechToTextDetailed } from "./_lib/tts-stt.ts";
+import { textToSpeech, speechToText, speechToTextDetailed, ensureWavFormat } from "./_lib/tts-stt.ts";
 import { computeSttMetrics } from "./_lib/scoring.ts";
 import { computeProsodyMetrics } from "./_lib/prosody.ts";
 import { scoreFromSignals } from "./_lib/scoring.ts";
@@ -21,7 +21,9 @@ const REWARD_TOKEN_TTL_MS = 30 * 60 * 1000;
 // HMAC-based reward tokens — stateless, so they survive Edge Function
 // scale-to-zero and work across concurrent instances.
 const REWARD_SECRET = new TextEncoder().encode(
-  Deno.env.get("DEEPSEEK_API_KEY") ?? Deno.env.get("CLERK_SECRET_KEY") ?? "fallback-reward-secret",
+  Deno.env.get("DEEPSEEK_API_KEY")?.trim() ||
+    Deno.env.get("CLERK_SECRET_KEY")?.trim() ||
+    "fallback-reward-secret",
 );
 
 async function signRewardToken(userId: string, expiresAt: number): Promise<string> {
@@ -184,6 +186,20 @@ function err(message: string, code?: number) {
   return { success: false, error: message, code };
 }
 
+function detectAudioFormat(c: Context): string {
+  const declared = (c.req.header("x-audio-format") || "").toLowerCase().trim();
+  if (declared) return declared === "m4a" ? "mp4" : declared;
+
+  const contentType = (c.req.header("content-type") || "").toLowerCase();
+  if (contentType.includes("webm")) return "webm";
+  if (contentType.includes("mp4") || contentType.includes("m4a")) return "m4a";
+  if (contentType.includes("mpeg") || contentType.includes("mp3")) return "mp3";
+  if (contentType.includes("ogg")) return "ogg";
+  if (contentType.includes("wav")) return "wav";
+  if (contentType.includes("flac")) return "flac";
+  return "wav";
+}
+
 // ===================================================================
 // GET /api/language/quota
 // ===================================================================
@@ -262,7 +278,7 @@ ${regenerate ? `Previous title was "${previousTitle}". Create something differen
         : []),
       { role: "user", content: `Generate a ${difficulty} level ${contentType || "text in the most suitable format"} for topic "${topic}" in ${targetLanguage || "English"}.` },
     ],
-    max_tokens: 2048,
+    max_tokens: 8192,
     temperature: regenerate ? 1.1 : 0.7,
     top_p: regenerate ? 0.95 : 0.9,
     response_format: { type: "json_object" },
@@ -279,7 +295,12 @@ ${regenerate ? `Previous title was "${previousTitle}". Create something differen
     return c.json(ok({}));
   }
   if (!content.text || typeof content.text !== "string" || !content.text.trim()) {
-    console.error("[lang] generate-text returned empty text", { content });
+    console.error("[lang] generate-text returned empty text", {
+      content,
+      raw: raw.slice(0, 1200),
+      finish_reason: response.choices[0]?.finish_reason,
+      usage: response.usage,
+    });
   }
   return c.json(ok(content));
 });
@@ -300,7 +321,7 @@ app.post("/translate", optionalClerkAuth, requireDeepseek, async (c) => {
       },
       { role: "user", content: text },
     ],
-    max_tokens: 1500,
+    max_tokens: 4096,
     response_format: { type: "json_object" },
   });
 
@@ -351,7 +372,7 @@ Return JSON only:
       },
       { role: "user", content: text },
     ],
-    max_tokens: 2000,
+    max_tokens: 8192,
     response_format: { type: "json_object" },
   });
 
@@ -384,7 +405,7 @@ app.post("/word-detail", optionalClerkAuth, requireDeepseek, async (c) => {
       },
       { role: "user", content: word },
     ],
-    max_tokens: 400,
+    max_tokens: 2048,
     response_format: { type: "json_object" },
   });
 
@@ -416,14 +437,14 @@ app.post("/tts", optionalClerkAuth, requireOpenai, async (c) => {
 
 app.post("/stt", optionalClerkAuth, requireOpenai, async (c) => {
   const audioBuffer = new Uint8Array(await c.req.arrayBuffer());
-  const format = c.req.header("x-audio-format") || "wav";
+  const format = detectAudioFormat(c);
   const targetLanguage = c.req.header("x-target-language");
 
   try {
     const transcript = await speechToText(audioBuffer, format, targetLanguage || undefined);
     return c.json(ok({ transcript }));
-  } catch (err) {
-    return c.json(err("Speech recognition failed: " + (err as Error).message, 500), 500);
+  } catch (error) {
+    return c.json(err("Speech recognition failed: " + (error as Error).message, 500), 500);
   }
 });
 
@@ -454,7 +475,7 @@ Return JSON:
       },
       { role: "user", content: `Target: "${targetText}"\nUser said: "${transcribedText}"` },
     ],
-    max_tokens: 2048,
+    max_tokens: 4096,
     response_format: { type: "json_object" },
   });
 
@@ -487,7 +508,7 @@ Return JSON:
       },
       { role: "user", content: `Target: "${targetText}"\nUser wrote: "${userText}"` },
     ],
-    max_tokens: 2048,
+    max_tokens: 4096,
     response_format: { type: "json_object" },
   });
 
@@ -528,17 +549,29 @@ app.post("/score-shadowing", optionalClerkAuth, requireDeepseek, requireOpenai, 
   const targetText = decodeBase64Header(c.req.header("x-target-text") || "");
   const language = c.req.header("x-language") || "en-US";
   const targetLanguage = c.req.header("x-target-language") || "en-US";
-  const audioFormat = c.req.header("x-audio-format") || "wav";
+  const audioFormat = detectAudioFormat(c);
 
   if (!targetText) {
     return c.json(err("Missing x-target-text header"), 400);
   }
 
   try {
+    // Convert compressed audio to 16 kHz mono WAV so both STT and prosody
+    // analysis see a consistent PCM buffer (prosody does not decode webm/m4a).
+    let wavBuffer = audioBuffer;
+    let wavFormat = audioFormat;
+    try {
+      const converted = await ensureWavFormat(audioBuffer, audioFormat);
+      wavBuffer = converted.buffer;
+      wavFormat = converted.format;
+    } catch (conversionError) {
+      console.warn("[score-shadowing] audio conversion failed:", conversionError);
+    }
+
     // Run STT and prosody in parallel
     const [detailedTranscript, prosodyMetrics] = await Promise.all([
-      speechToTextDetailed(audioBuffer, audioFormat, targetLanguage).catch(() => null),
-      computeProsodyMetrics(audioBuffer),
+      speechToTextDetailed(wavBuffer, wavFormat, targetLanguage).catch(() => null),
+      computeProsodyMetrics(wavBuffer),
     ]);
 
     const userTranscript = detailedTranscript?.text || "";
@@ -567,7 +600,7 @@ Return JSON:
           content: `Target text: "${targetText}"\nUser transcript: "${userTranscript || "[no transcript available]"}"\n\nPace evidence: ${sttMetrics ? `${sttMetrics.wordsPerSec.toFixed(1)} wps, ${sttMetrics.pauseCount} pauses` : "not available"}\nConfidence evidence: ${sttMetrics ? sttMetrics.meanConfidence.toFixed(2) : "not available"}`,
         },
       ],
-      max_tokens: 2048,
+      max_tokens: 4096,
       response_format: { type: "json_object" },
     });
 
@@ -601,8 +634,8 @@ Return JSON:
         weights: blended.weights,
       }),
     );
-  } catch (err) {
-    return c.json(err("Scoring failed: " + (err as Error).message, 500), 500);
+  } catch (error) {
+    return c.json(err("Scoring failed: " + (error as Error).message, 500), 500);
   }
 });
 
@@ -632,12 +665,22 @@ app.post("/score-recitation", optionalClerkAuth, requireDeepseek, async (c) => {
       return c.json(err("OpenAI not configured for audio analysis"), 503);
     }
     const audioBuffer = new Uint8Array(await c.req.arrayBuffer());
-    const audioFormat = c.req.header("x-audio-format") || "wav";
+    const audioFormat = detectAudioFormat(c);
 
     try {
+      let wavBuffer = audioBuffer;
+      let wavFormat = audioFormat;
+      try {
+        const converted = await ensureWavFormat(audioBuffer, audioFormat);
+        wavBuffer = converted.buffer;
+        wavFormat = converted.format;
+      } catch (conversionError) {
+        console.warn("[score-recitation] audio conversion failed:", conversionError);
+      }
+
       const [detailedTranscript, prosody] = await Promise.all([
-        speechToTextDetailed(audioBuffer, audioFormat, targetLanguage).catch(() => null),
-        computeProsodyMetrics(audioBuffer),
+        speechToTextDetailed(wavBuffer, wavFormat, targetLanguage).catch(() => null),
+        computeProsodyMetrics(wavBuffer),
       ]);
       userTranscript = detailedTranscript?.text || "";
       sttMetrics = detailedTranscript ? computeSttMetrics(detailedTranscript) : null;
@@ -673,7 +716,7 @@ Return JSON:
         content: `Target text: "${targetText}"\nUser recalled: "${userTranscript || "[not provided]"}"`,
       },
     ],
-    max_tokens: 2048,
+    max_tokens: 4096,
     response_format: { type: "json_object" },
   });
 
